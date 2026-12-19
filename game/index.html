@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>THERMAL POST — engineless glider mail run</title>
+<style>
+  html,body{margin:0;padding:0;background:#1b1030;height:100%;overflow:hidden;font-family:"Segoe UI",system-ui,-apple-system,Arial,sans-serif}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 700px at 50% 30%,#3a1c5e 0%,#1b1030 70%)}
+  canvas{display:block;border-radius:10px;box-shadow:0 18px 60px rgba(0,0,0,.55);touch-action:none;max-width:100vw;max-height:100vh}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="960" height="540"></canvas></div>
+<script>
+"use strict";
+/*CORE_START*/
+/* ===== THERMAL POST core simulation (shared verbatim with sim.mjs) =====
+   A paper-plane mail glider with NO engine. Energy is the only resource:
+   diving converts energy into speed + score, thermals are the only refill,
+   12 mail gates must be threaded while gusts and obstacles push back. */
+const TP_CONFIG = {
+  gates: 12,            // mail rings per run
+  gateSpacing: 460,     // px between gates
+  firstGateX: 620,
+  startEnergy: 52,      // of 100
+  passiveDrain: 1.3,   // energy / s, always (gliding still costs)
+  diveDrain: 5.1,       // extra energy / s while diving
+  climbDrain: 1.5,      // extra energy / s while pitching up
+  thermalGain: 15,      // energy / s inside a thermal column
+  diveScoreRate: 26,    // points / s while diving (x combo factor)
+  gateScore: 120, perfectBonus: 60, diveGateBonus: 80,
+  missPenalty: 3,       // energy lost when a gate is missed
+  hitPenalty: 11,       // energy lost on obstacle collision
+  worldH: 540, ceilY: 34, floorY: 506
+};
+function tpRng(seed){ let a = seed >>> 0; return function(){ a |= 0; a = a + 0x6D2B79F5 | 0;
+  let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function tpClamp(v,lo,hi){ return v < lo ? lo : (v > hi ? hi : v); }
+
+function tpNewRun(seed){
+  const rnd = tpRng(seed), C = TP_CONFIG;
+  const gates = [], thermals = [], obstacles = [], gusts = [];
+  let gy = 270;
+  for (let i = 0; i < C.gates; i++){
+    gy = tpClamp(gy + (rnd() * 2 - 1) * 150, 105, 435);
+    gates.push({ x: C.firstGateX + i * C.gateSpacing, y: gy, r: 66 - i * 2.6, hit: null });
+    /* gust for the segment leading into this gate: grows with gate index */
+    gusts.push((rnd() < 0.5 ? -1 : 1) * (18 + (i / (C.gates - 1)) * 132) * (0.55 + rnd() * 0.65));
+    if (i % 2 === 1 && i < C.gates - 1)   /* a thermal between every other pair of gates */
+      thermals.push({ x: C.firstGateX + i * C.gateSpacing + 235, y: 130 + rnd() * 280, w: 96, h: 230, used: false });
+    if (i >= 2 && rnd() < 0.72){          /* kite / balloon / bird obstacles from gate 3 on */
+      const types = ["kite", "balloon", "bird"];
+      obstacles.push({ x: C.firstGateX + i * C.gateSpacing - 215 - rnd() * 60,
+                       y: 90 + rnd() * 360, type: types[i % 3], hit: false, phase: rnd() * 6.28 });
+    }
+  }
+  return { seed, t: 0, x: 0, y: 270, vy: 0, speed: 150, energy: C.startEnergy,
+           score: 0, combo: 0, bestCombo: 0, gateIdx: 0, gatesHit: 0,
+           diving: false, gust: 0, invuln: 0, hits: 0, diveTime: 0, thermalTime: 0,
+           inThermal: false, done: false, won: false, gates, thermals, obstacles, gusts };
+}
+
+/* input: {pitch: -1 down | 0 | 1 up, dive: bool}. Returns event list. */
+function tpStep(s, input, dt){
+  const C = TP_CONFIG, ev = [];
+  if (s.done) return ev;
+  s.t += dt;
+  s.diving = !!input.dive;
+  const seg = tpClamp(s.gateIdx, 0, C.gates - 1);
+  s.gust = s.gusts[seg];
+  /* vertical control + gust push */
+  const targetVy = input.pitch * -195 + (s.diving ? 95 : 0);
+  const dv = targetVy - s.vy, maxDv = 560 * dt;
+  s.vy += tpClamp(dv, -maxDv, maxDv);
+  s.vy += s.gust * dt;
+  s.y += s.vy * dt;
+  if (s.y < C.ceilY){ s.y = C.ceilY; s.vy = Math.max(s.vy, 30); }
+  if (s.y > C.floorY){ s.y = C.floorY; s.vy = Math.min(s.vy, -60);
+    if (s.invuln <= 0){ s.energy -= 6; s.invuln = 1.0; ev.push({type:"ground"}); } }
+  /* forward speed: diving and descending are fast, climbing is slow */
+  s.speed = tpClamp(150 + (s.diving ? 95 : 0) + Math.max(0, s.vy) * 0.22 - Math.max(0, -s.vy) * 0.12, 105, 270);
+  s.x += s.speed * dt;
+  /* energy economy — the whole game */
+  let drain = C.passiveDrain + (s.diving ? C.diveDrain : 0) + (input.pitch > 0 ? C.climbDrain : 0);
+  s.inThermal = false;
+  for (const th of s.thermals){
+    if (Math.abs(s.x - th.x) < th.w / 2 && Math.abs(s.y - th.y) < th.h / 2){
+      s.inThermal = true; th.used = true; s.thermalTime += dt;
+      s.energy += C.thermalGain * dt;
+      s.vy -= 55 * dt; /* rising air lifts the glider */
+    }
+  }
+  s.energy = tpClamp(s.energy - drain * dt, 0, 100);
+  if (s.diving){ s.diveTime += dt; s.score += C.diveScoreRate * (1 + s.combo * 0.12) * dt; }
+  if (s.invuln > 0) s.invuln -= dt;
+  /* gate crossing */
+  const g = s.gates[s.gateIdx];
+  if (g && s.x >= g.x){
+    const dy = Math.abs(s.y - g.y);
+    if (dy <= g.r){
+      const perfect = dy <= g.r * 0.35;
+      const pts = C.gateScore + s.combo * 25 + (perfect ? C.perfectBonus : 0) + (s.diving ? C.diveGateBonus : 0);
+      s.score += pts; s.combo += 1; s.bestCombo = Math.max(s.bestCombo, s.combo);
+      s.gatesHit += 1; g.hit = true;
+      ev.push({type:"gate", pts, perfect, idx: s.gateIdx});
+    } else {
+      s.combo = 0; s.energy = Math.max(0, s.energy - C.missPenalty); g.hit = false;
+      ev.push({type:"miss", idx: s.gateIdx});
+    }
+    s.gateIdx += 1;
+  }
+  /* obstacle collision */
+  for (const o of s.obstacles){
+    if (!o.hit && s.invuln <= 0 && Math.abs(s.x - o.x) < 36 && Math.abs(s.y - o.y) < 42){
+      o.hit = true; s.hits += 1; s.combo = 0; s.invuln = 1.2;
+      s.energy = Math.max(0, s.energy - C.hitPenalty);
+      ev.push({type:"hit", kind: o.type});
+    }
+  }
+  if (s.gateIdx >= C.gates && s.x > s.gates[C.gates - 1].x + 170){ s.done = true; s.won = true; ev.push({type:"win"}); }
+  if (s.energy <= 0){ s.done = true; s.won = false; ev.push({type:"lose"}); }
+  return ev;
+}
+function tpRating(s){
+  if (!s.won) return "—";
+  const v = s.score + s.gatesHit * 40 + s.energy * 4;
+  return v >= 3200 ? "S" : v >= 2650 ? "A" : v >= 1950 ? "B" : "C";
+}
+const TP_CORE = { CONFIG: TP_CONFIG, rng: tpRng, newRun: tpNewRun, step: tpStep, rating: tpRating, clamp: tpClamp };
+/*CORE_END*/
+if (typeof window !== "undefined") window.__TP = TP_CORE;
+
+/* ============================ rendering / input ============================ */
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+const W = 960, H = 540, PLANE_X = 250;
+const params = new URLSearchParams(location.search);
+const SHOT = parseInt(params.get("shot") || "0", 10);
+
+let run = TP_CORE.newRun((Math.random() * 1e9) | 0);
+let mode = "menu";               // menu | play | over
+let keys = {}, touchPitch = 0, touchDive = false, dragY = null, tapT = 0;
+let trail = [], floaters = [], shake = 0, flash = 0;
+let soundOn = true, audioCtx = null;
+const cloudRnd = TP_CORE.rng(777);
+const clouds = Array.from({length: 26}, () => ({x: cloudRnd() * 2400, y: 30 + cloudRnd() * 300, s: 0.5 + cloudRnd() * 1.3, layer: cloudRnd() < 0.5 ? 0.25 : 0.5}));
+const stars = Array.from({length: 70}, () => ({x: cloudRnd() * W, y: cloudRnd() * 240, r: cloudRnd() * 1.6 + 0.4}));
+
+function beep(freq, dur, type, vol, slide){
+  if (!soundOn) return;
+  try{
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    if (slide) o.frequency.exponentialRampToValueAtTime(slide, audioCtx.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g).connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + dur);
+  }catch(e){}
+}
+function sfx(name){
+  if (name === "gate"){ beep(880, .16, "sine", .14, 1320); }
+  else if (name === "perfect"){ beep(1175, .2, "sine", .15, 1760); setTimeout(()=>beep(1568,.18,"sine",.12),70); }
+  else if (name === "miss"){ beep(220, .22, "triangle", .12, 150); }
+  else if (name === "hit"){ beep(140, .25, "sawtooth", .14, 70); }
+  else if (name === "win"){ [659,784,988,1319].forEach((f,i)=>setTimeout(()=>beep(f,.28,"sine",.14),i*130)); }
+  else if (name === "lose"){ beep(392, .5, "triangle", .13, 130); }
+}
+
+function startRun(seed){
+  run = TP_CORE.newRun(seed != null ? seed : (Math.random() * 1e9) | 0);
+  trail = []; floaters = []; mode = "play";
+}
+function currentInput(){
+  let pitch = 0;
+  if (keys.ArrowUp || keys.KeyW) pitch = 1;
+  if (keys.ArrowDown || keys.KeyS) pitch = -1;
+  if (touchPitch) pitch = touchPitch;
+  return { pitch, dive: !!(keys.Space || touchDive) };
+}
+addEventListener("keydown", e => {
+  if (["ArrowUp","ArrowDown","Space"].includes(e.code)) e.preventDefault();
+  keys[e.code] = true;
+  if (e.code === "KeyM"){ soundOn = !soundOn; }
+  if (e.code === "KeyR" && mode !== "menu") startRun();
+  if ((e.code === "Enter" || e.code === "Space") && mode !== "play" && !SHOT) startRun();
+});
+addEventListener("keyup", e => keys[e.code] = false);
+function canvasPos(e){ const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height }; }
+cv.addEventListener("pointerdown", e => {
+  const p = canvasPos(e); dragY = p.y; tapT = performance.now();
+  if (mode !== "play" && !SHOT){ startRun(); return; }
+  if (p.x > W - 150 && p.y > H - 110){ touchDive = true; return; }   // DIVE button
+  touchPitch = p.y < H / 2 ? 1 : -1;
+});
+cv.addEventListener("pointermove", e => {
+  if (dragY == null) return;
+  const p = canvasPos(e);
+  if (Math.abs(p.y - dragY) > 14){ touchPitch = p.y < dragY ? 1 : -1; dragY = p.y; }
+});
+function pointerEnd(e){
+  if (performance.now() - tapT < 220 && mode === "play") touchDive = true, setTimeout(()=>touchDive=false, 380);
+  dragY = null; touchPitch = 0; if (!keys.Space) setTimeout(()=>touchDive=false, 60);
+}
+cv.addEventListener("pointerup", pointerEnd);
+cv.addEventListener("pointercancel", pointerEnd);
+
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+function text(str,x,y,size,color,align,weight){
+  ctx.font = (weight||700) + " " + size + "px 'Segoe UI',system-ui,Arial,sans-serif";
+  ctx.textAlign = align || "left"; ctx.textBaseline = "middle";
+  ctx.fillStyle = "rgba(20,8,40,.55)"; ctx.fillText(str,x+2,y+2);
+  ctx.fillStyle = color; ctx.fillText(str,x,y);
+}
+const sx = wx => PLANE_X + (wx - run.x);
+
+function drawSky(t){
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,"#2b1650"); g.addColorStop(.38,"#6d2a6e"); g.addColorStop(.68,"#c94f6d"); g.addColorStop(.88,"#f28c5a"); g.addColorStop(1,"#f7b267");
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  for (const st of stars){ ctx.globalAlpha = .5; ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(st.x, st.y, st.r, 0, 7); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  /* low sun */
+  const sunX = 760 - (run.x * 0.02 % 60), sunY = 392;
+  const sg = ctx.createRadialGradient(sunX,sunY,10,sunX,sunY,150);
+  sg.addColorStop(0,"rgba(255,226,160,.95)"); sg.addColorStop(.35,"rgba(255,170,90,.55)"); sg.addColorStop(1,"rgba(255,140,80,0)");
+  ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(sunX,sunY,150,0,7); ctx.fill();
+  ctx.fillStyle = "#ffe9b0"; ctx.beginPath(); ctx.arc(sunX,sunY,44,0,7); ctx.fill();
+  /* parallax cloud layers */
+  for (const c of clouds){
+    let cx = ((c.x - run.x * c.layer) % 2400 + 2400) % 2400 - 220;
+    ctx.fillStyle = c.layer < .4 ? "rgba(90,50,120,.5)" : "rgba(255,190,170,.42)";
+    ctx.beginPath();
+    ctx.ellipse(cx, c.y, 62*c.s, 17*c.s, 0, 0, 7);
+    ctx.ellipse(cx+42*c.s, c.y+6*c.s, 44*c.s, 13*c.s, 0, 0, 7);
+    ctx.ellipse(cx-44*c.s, c.y+7*c.s, 40*c.s, 12*c.s, 0, 0, 7);
+    ctx.fill();
+  }
+  /* distant ridge + near hills (parallax) */
+  ridge(0.12, 452, 46, "rgba(74,36,96,.75)");
+  ridge(0.3, 492, 34, "rgba(46,22,70,.92)");
+  ctx.fillStyle = "#2a1445"; ctx.fillRect(0, 516, W, 24);
+  ctx.fillStyle = "rgba(255,210,150,.8)";
+  for (let i=0;i<26;i++){ const lx = ((i*173 - run.x*0.55) % (W+80) + W+80) % (W+80) - 40;
+    ctx.fillRect(lx, 524 + (i%3)*4, 3, 3); }
+}
+function ridge(par, base, amp, color){
+  ctx.fillStyle = color; ctx.beginPath(); ctx.moveTo(0,H);
+  for (let x=0;x<=W;x+=24){
+    const wx = x + run.x * par;
+    const y = base - Math.abs(Math.sin(wx*0.006)) * amp - Math.sin(wx*0.021) * amp * .32;
+    ctx.lineTo(x,y);
+  }
+  ctx.lineTo(W,H); ctx.closePath(); ctx.fill();
+}
+function drawThermal(th, t){
+  const x = sx(th.x); if (x < -160 || x > W+160) return;
+  const top = th.y - th.h/2, bot = th.y + th.h/2;
+  const g = ctx.createLinearGradient(0,bot,0,top);
+  g.addColorStop(0,"rgba(255,190,90,0)"); g.addColorStop(.5,"rgba(255,200,110,.20)"); g.addColorStop(1,"rgba(255,220,150,0)");
+  ctx.fillStyle = g; rr(x-th.w/2, top, th.w, th.h, 44); ctx.fill();
+  ctx.strokeStyle = "rgba(255,214,140,.5)"; ctx.lineWidth = 2; ctx.setLineDash([7,9]); ctx.stroke(); ctx.setLineDash([]);
+  const rnd = TP_CORE.rng(4242);
+  for (let i=0;i<22;i++){
+    const px = x - th.w/2 + 10 + rnd() * (th.w-20);
+    const prog = (rnd() + t * (0.22 + rnd()*0.2)) % 1;
+    const py = bot - prog * th.h;
+    ctx.globalAlpha = Math.sin(prog*Math.PI) * .9;
+    ctx.fillStyle = "#ffd98a"; ctx.beginPath(); ctx.arc(px + Math.sin(t*3+i)*5, py, 2.6, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (mode !== "menu") text("THERMAL +ENERGY", x, Math.max(94, top - 16), 13, "#ffd98a", "center", 800);
+}
+function drawGate(g, i, t){
+  const x = sx(g.x); if (x < -140 || x > W+140) return;
+  const isNext = i === run.gateIdx;
+  const pulse = isNext ? 1 + Math.sin(t*6)*0.045 : 1;
+  ctx.save(); ctx.translate(x, g.y); ctx.scale(pulse, pulse);
+  ctx.shadowColor = g.hit === true ? "#7dffb0" : g.hit === false ? "#ff7d7d" : "#ffd166";
+  ctx.shadowBlur = isNext ? 26 : 12;
+  ctx.lineWidth = isNext ? 7 : 5;
+  ctx.strokeStyle = g.hit === true ? "#7dffb0" : g.hit === false ? "rgba(255,125,125,.65)" : "#ffd166";
+  ctx.beginPath(); ctx.arc(0,0,g.r,0,7); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 2; ctx.strokeStyle = "rgba(255,255,255,.75)";
+  ctx.beginPath(); ctx.arc(0,0,g.r-7,0,7); ctx.stroke();
+  /* envelope icon */
+  ctx.fillStyle = "#fff7e6"; rr(-17,-11,34,22,3); ctx.fill();
+  ctx.strokeStyle = "#c94f6d"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(-17,-11); ctx.lineTo(0,3); ctx.lineTo(17,-11); ctx.stroke();
+  ctx.restore();
+  if (mode !== "menu") text("MAIL " + (i+1), x, g.y - g.r - 18, 13, isNext ? "#ffe9a8" : "rgba(255,255,255,.75)", "center", 800);
+  if (isNext && mode !== "menu") text("▼ NEXT", x, g.y - g.r - 38, 12, "#fff", "center", 800);
+}
+function drawObstacle(o, t){
+  const x = sx(o.x); if (x < -120 || x > W+120) return;
+  const bob = Math.sin(t*2.1 + o.phase) * 7, y = o.y + bob;
+  ctx.save(); ctx.translate(x,y); if (o.hit) ctx.globalAlpha = .35;
+  if (o.type === "kite"){
+    ctx.rotate(Math.sin(t*1.7+o.phase)*.18);
+    ctx.fillStyle = "#ff5d8f"; ctx.beginPath(); ctx.moveTo(0,-34); ctx.lineTo(24,0); ctx.lineTo(0,40); ctx.lineTo(-24,0); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#ffd166"; ctx.beginPath(); ctx.moveTo(0,-34); ctx.lineTo(24,0); ctx.lineTo(0,0); ctx.lineTo(-24,0); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(0,40);
+    for (let i=1;i<=5;i++) ctx.lineTo(Math.sin(t*4+i)*9, 40+i*15);
+    ctx.stroke();
+    for (let i=1;i<=4;i++){ ctx.fillStyle = i%2?"#7dd3fc":"#ff5d8f";
+      const bx=Math.sin(t*4+i)*9, by=40+i*15; ctx.beginPath(); ctx.moveTo(bx-7,by); ctx.lineTo(bx+7,by); ctx.lineTo(bx,by+8); ctx.closePath(); ctx.fill(); }
+  } else if (o.type === "balloon"){
+    const cols = ["#ff5d5d","#ffd166","#4ecdc4","#ff8fab"];
+    for (let i=0;i<4;i++){ ctx.fillStyle = cols[i]; ctx.beginPath();
+      ctx.ellipse(-24+i*16, -12, 15, 30, 0, 0, 7); ctx.fill(); }
+    ctx.strokeStyle = "rgba(60,30,20,.8)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(-16,14); ctx.lineTo(-10,34); ctx.moveTo(16,14); ctx.lineTo(10,34); ctx.stroke();
+    ctx.fillStyle = "#8a5a33"; rr(-13,34,26,18,3); ctx.fill();
+    ctx.fillStyle = "#6e4525"; ctx.fillRect(-13,40,26,3);
+  } else { /* bird */
+    const flap = Math.sin(t*11 + o.phase) * 15;
+    ctx.fillStyle = "#33415c";
+    ctx.beginPath(); ctx.ellipse(0,0,24,10,-.12,0,7); ctx.fill();
+    ctx.beginPath(); ctx.arc(-24,-4,8,0,7); ctx.fill();
+    ctx.fillStyle = "#ffb703"; ctx.beginPath(); ctx.moveTo(-31,-5); ctx.lineTo(-43,-2); ctx.lineTo(-31,1); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#46587a";
+    ctx.beginPath(); ctx.moveTo(-2,-4); ctx.quadraticCurveTo(8,-24-flap,30,-16-flap); ctx.quadraticCurveTo(14,-2,4,2); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(20,0); ctx.lineTo(38,-7); ctx.lineTo(36,5); ctx.lineTo(22,6); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(-26,-6,2.4,0,7); ctx.fill();
+  }
+  ctx.restore();
+  if (mode !== "menu") text(o.type.toUpperCase(), x, Math.max(94, y - 52), 11, "rgba(255,255,255,.8)", "center", 800);
+}
+function drawPlane(t){
+  /* trail */
+  for (let i=0;i<trail.length;i++){
+    const p = trail[i], a = i / trail.length;
+    ctx.globalAlpha = a * (run.diving ? .75 : .4);
+    ctx.fillStyle = run.diving ? "#ffd166" : "#ffffff";
+    ctx.beginPath(); ctx.arc(PLANE_X - (trail.length-i)*7, p.y, 2 + a*3.4, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  const ang = TP_CORE.clamp(run.vy / 620, -.5, .62);
+  ctx.save(); ctx.translate(PLANE_X, run.y); ctx.rotate(ang);
+  if (run.invuln > 0 && ((t*14)|0) % 2 === 0) ctx.globalAlpha = .45;
+  ctx.shadowColor = "rgba(0,0,0,.4)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 5;
+  /* paper plane: white body, shaded fold, red mail stripe */
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.moveTo(38,0); ctx.lineTo(-30,-17); ctx.lineTo(-14,0); ctx.lineTo(-30,15); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#d9e4f5";
+  ctx.beginPath(); ctx.moveTo(38,0); ctx.lineTo(-14,0); ctx.lineTo(-30,15); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#b9c9e4";
+  ctx.beginPath(); ctx.moveTo(-14,0); ctx.lineTo(-24,17); ctx.lineTo(-6,4); ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#e63950"; ctx.beginPath(); ctx.moveTo(38,0); ctx.lineTo(14,-6.4); ctx.lineTo(12,0); ctx.lineTo(15,5.6); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#c94f6d"; rr(-16,-13,17,11,2); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.font = "800 8px Arial"; ctx.textAlign="center"; ctx.textBaseline="middle"; ctx.fillText("✉",-7.5,-7);
+  ctx.restore();
+  if (run.diving) text("DIVING +SCORE  −ENERGY", PLANE_X, run.y - 46, 13, "#ffd166", "center", 800);
+  if (run.inThermal) text("+ ENERGY", PLANE_X, run.y - 46, 15, "#a7f3c9", "center", 800);
+}
+function gustArrow(x,y,strength,label){
+  const dir = strength >= 0 ? 1 : -1, mag = Math.min(1, Math.abs(strength)/150);
+  const len = 16 + mag*30;
+  ctx.save(); ctx.translate(x,y);
+  ctx.strokeStyle = mag > .62 ? "#ff8fa3" : "#ffd166"; ctx.fillStyle = ctx.strokeStyle; ctx.lineWidth = 4; ctx.lineCap="round";
+  ctx.beginPath(); ctx.moveTo(0,-dir*len/2); ctx.lineTo(0,dir*len/2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-8, dir*(len/2-2)); ctx.lineTo(8, dir*(len/2-2)); ctx.lineTo(0, dir*(len/2+11)); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  text(label, x, y + 34, 11, "#ffe9a8", "center", 800);
+}
+function drawHUD(t){
+  /* top bar */
+  ctx.fillStyle = "rgba(24,10,44,.72)"; rr(12,10,W-24,64,12); ctx.fill();
+  ctx.strokeStyle = "rgba(255,209,102,.45)"; ctx.lineWidth = 1.5; ctx.stroke();
+  text("THERMAL POST", 28, 30, 19, "#ffd166", "left", 900);
+  text("engineless mail glider", 28, 55, 11.5, "rgba(255,255,255,.75)", "left", 600);
+  text("SCORE", 268, 26, 11, "rgba(255,255,255,.7)", "left", 800);
+  text(String(Math.floor(run.score)), 268, 52, 27, "#fff", "left", 900);
+  text("COMBO", 392, 26, 11, "rgba(255,255,255,.7)", "left", 800);
+  text("×" + run.combo, 392, 52, 27, run.combo >= 3 ? "#ffd166" : "#fff", "left", 900);
+  /* energy bar */
+  text("ENERGY — dive spends it, thermals refill it", 492, 26, 11, "rgba(255,255,255,.8)", "left", 800);
+  ctx.fillStyle = "rgba(255,255,255,.16)"; rr(492,40,238,20,9); ctx.fill();
+  const ew = 238 * run.energy / 100;
+  const eg = ctx.createLinearGradient(492,0,730,0);
+  eg.addColorStop(0, run.energy < 25 ? "#ff5d5d" : "#ffb703"); eg.addColorStop(1,"#7dffb0");
+  ctx.fillStyle = eg; if (ew > 4){ rr(492,40,ew,20,9); ctx.fill(); }
+  text(Math.round(run.energy) + "", 611, 51, 14, "#ffffff", "center", 900);
+  /* gate pips */
+  text("MAIL", 756, 26, 11, "rgba(255,255,255,.7)", "left", 800);
+  for (let i=0;i<12;i++){
+    const px = 756 + (i%6)*30, py = 44 + ((i/6)|0)*17;
+    ctx.beginPath(); ctx.arc(px+8,py,7,0,7);
+    ctx.fillStyle = run.gates[i].hit === true ? "#7dffb0" : run.gates[i].hit === false ? "#ff7d7d"
+                  : i === run.gateIdx ? "#ffd166" : "rgba(255,255,255,.28)";
+    ctx.fill();
+    ctx.fillStyle = "#241040"; ctx.font = "800 9px Arial"; ctx.textAlign="center"; ctx.textBaseline="middle";
+    ctx.fillText(String(i+1), px+8, py);
+  }
+  /* gust forecast panel */
+  const nextGust = run.gusts[Math.min(run.gateIdx+1, 11)];
+  ctx.fillStyle = "rgba(24,10,44,.68)"; rr(12,86,196,92,12); ctx.fill();
+  ctx.strokeStyle = "rgba(255,209,102,.4)"; ctx.lineWidth = 1.5; ctx.stroke();
+  text("GUST FORECAST", 26, 104, 12, "#ffd166", "left", 900);
+  gustArrow(58, 136, run.gust, "NOW");
+  gustArrow(140, 136, nextGust, "NEXT GATE");
+  text("speed " + Math.round(run.speed) + " px/s", 16, H-66, 12.5, "rgba(255,255,255,.9)", "left", 700);
+  text(soundOn ? "SOUND: ON  (M)" : "SOUND: OFF  (M)", 16, H-44, 12.5, "rgba(255,255,255,.75)", "left", 700);
+  /* touch dive button */
+  ctx.fillStyle = run.diving ? "rgba(255,183,3,.9)" : "rgba(24,10,44,.65)";
+  rr(W-142,H-96,128,80,16); ctx.fill();
+  ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 2; ctx.stroke();
+  text("DIVE", W-78, H-66, 22, run.diving ? "#241040" : "#ffd166", "center", 900);
+  text("hold SPACE / tap", W-78, H-40, 11, run.diving ? "#241040" : "rgba(255,255,255,.8)", "center", 700);
+  text("UP/DOWN or W/S: pitch  ·  drag on touch", 16, H-20, 12.5, "rgba(255,255,255,.8)", "left", 700);
+}
+function panel(x,y,w,h){
+  ctx.fillStyle = "rgba(22,9,42,.86)"; rr(x,y,w,h,18); ctx.fill();
+  ctx.strokeStyle = "rgba(255,209,102,.65)"; ctx.lineWidth = 2; ctx.stroke();
+}
+function drawMenu(){
+  panel(238,86,484,368);
+  text("THERMAL POST", W/2, 140, 44, "#ffd166", "center", 900);
+  text("You are a paper-plane postman. No engine.", W/2, 182, 17, "#fff", "center", 700);
+  text("Thread 12 mail rings before your energy runs out.", W/2, 208, 15.5, "rgba(255,255,255,.85)", "center", 600);
+  const rows = [
+    ["UP/DOWN / W S / drag", "pitch up & down"],
+    ["hold SPACE  /  tap DIVE", "dive: +speed +score, −energy"],
+    ["golden THERMAL columns", "the ONLY energy refill"],
+    ["gust arrows (top-left)", "forecast: wind push, now + next"],
+    ["kite / balloon / bird", "collision: -11 energy, combo lost"],
+  ];
+  rows.forEach((r,i)=>{
+    text(r[0], 282, 248+i*30, 14.5, "#ffd166", "left", 800);
+    text(r[1], 484, 248+i*30, 14.5, "#fff", "left", 600);
+  });
+  ctx.fillStyle = "#ffb703"; rr(W/2-118,404,236,40,12); ctx.fill();
+  text("▶  START DELIVERY", W/2, 425, 18, "#241040", "center", 900);
+}
+function drawOver(){
+  panel(258,92,444,356);
+  if (run.won){
+    text("DELIVERY COMPLETE!", W/2, 140, 32, "#7dffb0", "center", 900);
+    text("All 12 gates flown — the mail got through.", W/2, 172, 15, "#fff", "center", 600);
+  } else {
+    text("OUT OF ENERGY", W/2, 140, 32, "#ff8fa3", "center", 900);
+    text("The glider settles into the dusk fields…", W/2, 172, 15, "#fff", "center", 600);
+  }
+  ctx.beginPath(); ctx.arc(W/2, 232, 34, 0, 7);
+  ctx.fillStyle = "#ffd166"; ctx.fill();
+  text(TP_CORE.rating(run), W/2, 234, 38, "#241040", "center", 900);
+  const stats = [
+    ["Final score", Math.floor(run.score)],
+    ["Mail gates hit", run.gatesHit + " / 12"],
+    ["Best combo", "×" + run.bestCombo],
+    ["Energy left", Math.round(run.energy)],
+    ["Dive time", run.diveTime.toFixed(1) + "s"],
+    ["Thermal time", run.thermalTime.toFixed(1) + "s"],
+    ["Collisions", run.hits],
+  ];
+  stats.forEach((r,i)=>{
+    const col = i % 2, row = (i/2)|0, x = 320 + col*200, y = 292 + row*30;
+    text(r[0], x, y, 13.5, "rgba(255,255,255,.75)", "left", 700);
+    text(String(r[1]), x+128, y, 15, "#fff", "left", 900);
+  });
+  ctx.fillStyle = "#ffb703"; rr(W/2-104,404,208,38,12); ctx.fill();
+  text("↻  FLY AGAIN (R)", W/2, 424, 17, "#241040", "center", 900);
+}
+function render(t){
+  ctx.save();
+  if (shake > 0){ ctx.translate((Math.random()-.5)*shake, (Math.random()-.5)*shake); }
+  drawSky(t);
+  for (const th of run.thermals) drawThermal(th, t);
+  run.gates.forEach((g,i)=>drawGate(g,i,t));
+  for (const o of run.obstacles) drawObstacle(o,t);
+  drawPlane(t);
+  ctx.restore();
+  if (flash > 0){ ctx.fillStyle = "rgba(255,90,90," + (flash*.28) + ")"; ctx.fillRect(0,0,W,H); }
+  drawHUD(t);
+  for (const f of floaters) text(f.str, f.x, f.y, f.size, f.color, "center", 900);
+  if (mode === "menu") drawMenu();
+  if (mode === "over") drawOver();
+}
+
+/* ---- deterministic screenshot scenes (?shot=1..4) ---- */
+function setupShot(n){
+  startRun(20261219);
+  const g = run.gates;
+  if (n === 1){ /* diving through gate 5, combo alive */
+    run.gateIdx = 4; run.gatesHit = 4; run.combo = 4; run.bestCombo = 4;
+    g.forEach((gg,i)=>{ if (i<4) gg.hit = true; });
+    run.x = g[4].x - 6; run.y = g[4].y + 8; run.vy = 150; run.diving = true;
+    run.energy = 63; run.score = 1180; run.speed = 248;
+    floaters = [{str:"+265  PERFECT DIVE!", x:PLANE_X+185, y:run.y-104, size:24, color:"#ffd166"}];
+    trail = Array.from({length:16},(_,i)=>({y: run.y - 34 + i*2.1}));
+  } else if (n === 2){ /* riding a thermal to refill */
+    run.gateIdx = 3; run.gatesHit = 3; run.combo = 3; run.bestCombo = 3;
+    g.forEach((gg,i)=>{ if (i<3) gg.hit = true; });
+    const th = run.thermals[1];
+    run.x = th.x; run.y = th.y; run.vy = -70; run.inThermal = true;
+    run.energy = 34; run.score = 760; run.speed = 138;
+    floaters = [{str:"+ ENERGY  34 → climbing", x:PLANE_X+150, y:run.y-104, size:22, color:"#a7f3c9"}];
+    trail = Array.from({length:14},(_,i)=>({y: run.y + 26 - i*1.9}));
+  } else if (n === 3){ /* late run: strong gust forecast + obstacles */
+    run.gateIdx = 8; run.gatesHit = 7; run.combo = 2; run.bestCombo = 6;
+    g.forEach((gg,i)=>{ if (i<8) gg.hit = i !== 5; });
+    run.gusts[8] = 138; run.gusts[9] = -121;
+    run.obstacles.forEach(o=>{ if(o.type==="bird") o.y += 56; });
+    run.x = g[8].x - 330; run.y = g[8].y - 96; run.vy = 118;
+    run.energy = 41; run.score = 1745; run.speed = 196;
+    floaters = [{str:"GUST pushing you DOWN — pitch up!", x:648, y:136, size:20, color:"#ff8fa3"}];
+    trail = Array.from({length:14},(_,i)=>({y: run.y - 20 + i*1.5}));
+  } else if (n === 4){ /* settlement */
+    run.gateIdx = 12; run.gatesHit = 11; run.combo = 5; run.bestCombo = 8;
+    g.forEach((gg,i)=>{ gg.hit = i !== 9; });
+    run.x = g[11].x + 190; run.y = 250; run.energy = 38; run.score = 2620;
+    run.diveTime = 9.4; run.thermalTime = 6.2; run.hits = 1;
+    run.done = true; run.won = true; mode = "over";
+    trail = Array.from({length:12},(_,i)=>({y: 262 - i}));
+  }
+  mode = n === 4 ? "over" : "play";
+}
+
+let last = performance.now(), acc = 0;
+function frame(now){
+  requestAnimationFrame(frame);
+  const t = now / 1000;
+  if (SHOT){ render(3.7); return; }        /* frozen deterministic scene */
+  let dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (mode === "play"){
+    acc += dt;
+    const step = 1/60;
+    while (acc >= step){
+      acc -= step;
+      const evs = TP_CORE.step(run, currentInput(), step);
+      for (const e of evs){
+        if (e.type === "gate"){ sfx(e.perfect ? "perfect" : "gate");
+          floaters.push({str:"+"+e.pts+(e.perfect?" PERFECT":""), x:PLANE_X+90, y:run.y-70, size:e.perfect?24:20, color:"#ffd166", life:1.1}); }
+        if (e.type === "miss"){ sfx("miss");
+          floaters.push({str:"MISSED MAIL −3⚡", x:PLANE_X+90, y:run.y-70, size:18, color:"#ff8fa3", life:1.1}); }
+        if (e.type === "hit"){ sfx("hit"); shake = 13; flash = 1;
+          floaters.push({str:e.kind.toUpperCase()+" HIT −11⚡", x:PLANE_X+90, y:run.y-70, size:19, color:"#ff8fa3", life:1.2}); }
+        if (e.type === "win"){ sfx("win"); mode = "over"; }
+        if (e.type === "lose"){ sfx("lose"); mode = "over"; }
+      }
+      trail.push({y: run.y}); if (trail.length > 18) trail.shift();
+    }
+  } else { trail.push({y: run.y + Math.sin(t*2)*2}); if (trail.length > 18) trail.shift(); }
+  floaters = floaters.filter(f => (f.life -= dt) > 0);
+  floaters.forEach(f => f.y -= 34 * dt);
+  shake = Math.max(0, shake - dt*46); flash = Math.max(0, flash - dt*2.4);
+  render(t);
+}
+if (SHOT) setupShot(SHOT);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
